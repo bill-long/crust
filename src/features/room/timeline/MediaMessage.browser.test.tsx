@@ -418,6 +418,37 @@ describe("plain media that can't be streamed", () => {
 		expect(view.video()?.paused).toBe(true);
 	});
 
+	it.each([
+		["straight away", false],
+		["after a failed download and a retry", true],
+	])("resumes where streaming broke %s", async (_name, failFirst) => {
+		const fetchMock = vi.fn(async () => new Response(videoFixture()));
+		if (failFirst) {
+			fetchMock.mockResolvedValueOnce(new Response(null, { status: 502 }));
+		}
+		vi.stubGlobal("fetch", fetchMock);
+		const view = renderVideo();
+		const el = view.video();
+		if (!el) throw new Error("no player");
+		// Paused, so that the position only moves if we restore it.
+		Object.defineProperty(el, "currentTime", {
+			value: 1.8,
+			configurable: true,
+		});
+		fireEvent.error(el);
+		// Hand the real property back before the blob loads.
+		Reflect.deleteProperty(el, "currentTime");
+		if (failFirst) {
+			fireEvent.click(await view.findByRole("button", { name: "Try again" }));
+		}
+		await waitFor(() => expect(view.video()?.videoWidth).toBe(1280));
+		await waitFor(() =>
+			expect(view.video()?.currentTime).toBeGreaterThanOrEqual(1.8),
+		);
+		// A retry is a request to play; otherwise a paused video stays paused.
+		if (!failFirst) expect(view.video()?.paused).toBe(true);
+	});
+
 	it("shows an unclipped focus outline on the player", () => {
 		const view = renderVideo();
 		const box = view.video()?.parentElement;
