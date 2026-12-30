@@ -10,8 +10,12 @@ import { createMediaFetcher } from "../../../client/media";
 import { mediaBlobType } from "../../../lib/mediaBlobType";
 
 /**
- * Ceiling on a whole-file download into memory. Enforced against the bytes
- * actually received, because the size in the event is sender-supplied.
+ * Ceiling on a whole-file download into memory. The bytes actually received are
+ * the hard limit, since the size in the event is sender-supplied and may be
+ * understated. A claimed size over the limit is still taken at its word: some
+ * homeservers send no Content-Length, so an honest oversized file would otherwise
+ * cost the user the whole allowance before being refused. A sender who overstates
+ * it only loses inline playback; the failure card still offers the download.
  */
 export const MAX_FALLBACK_BYTES = 200 * 1024 * 1024;
 
