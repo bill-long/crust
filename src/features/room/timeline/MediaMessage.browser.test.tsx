@@ -1,5 +1,7 @@
 import type { MatrixClient } from "matrix-js-sdk";
 import { createSignal } from "solid-js";
+import "../../../styles/global.css";
+import { videoFixture } from "../../../test/videoFixture";
 
 vi.mock("../../../client/client", () => ({
 	useClient: () => ({
@@ -22,10 +24,12 @@ vi.mock("../../../client/client", () => ({
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EncryptedFileInfo } from "../composer/media/attachmentCrypto";
+import { createDecryptedObjectUrl } from "../composer/media/useDecryptedMedia";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import { MediaAudio } from "./MediaAudio";
 import { MediaFile } from "./MediaFile";
 import { MediaVideo } from "./MediaVideo";
+import { MAX_FALLBACK_BYTES } from "./useMediaFallback";
 
 function bytesToBase64Unpadded(bytes: Uint8Array): string {
 	let binary = "";
@@ -84,6 +88,18 @@ function tamperFirstByte(buffer: ArrayBuffer): void {
 	bytes[0] = first ^ 0xff;
 }
 
+function EncryptedImageProbe(props: {
+	file: EncryptedFileInfo;
+	mimetype: string;
+}) {
+	const media = createDecryptedObjectUrl(
+		() => "https://hs.example/cipher",
+		() => props.file,
+		() => props.mimetype,
+	);
+	return <img src={media.url() ?? undefined} alt="" />;
+}
+
 afterEach(() => {
 	cleanup();
 	vi.unstubAllGlobals();
@@ -102,6 +118,7 @@ describe("encrypted MediaVideo", () => {
 				httpUrl="https://hs.example/cipher"
 				file={file}
 				mimetype="video/mp4"
+				size={null}
 				posterUrl={null}
 				label="clip.mp4"
 				isEncrypted={true}
@@ -132,6 +149,7 @@ describe("encrypted MediaVideo", () => {
 				httpUrl="https://hs.example/cipher"
 				file={file}
 				mimetype="video/mp4"
+				size={null}
 				posterUrl={null}
 				label="clip.mp4"
 				isEncrypted={true}
@@ -170,6 +188,7 @@ describe("encrypted MediaVideo", () => {
 				httpUrl="https://hs.example/cipher-video"
 				file={video.file}
 				mimetype="video/mp4"
+				size={null}
 				posterUrl={null}
 				thumbnailUrl="https://hs.example/cipher-thumb"
 				thumbnailFile={thumb.file}
@@ -218,6 +237,7 @@ describe("encrypted MediaVideo", () => {
 				httpUrl="https://hs.example/cipher-video"
 				file={video.file}
 				mimetype="video/mp4"
+				size={null}
 				posterUrl={null}
 				thumbnailUrl="https://hs.example/cipher-thumb"
 				thumbnailFile={thumb.file}
@@ -242,6 +262,25 @@ describe("encrypted MediaVideo", () => {
 	});
 });
 
+describe("encrypted SVG", () => {
+	it("renders without an app-origin URL", async () => {
+		const { file, ciphertext } = await encryptAttachment(
+			new TextEncoder().encode(
+				'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>',
+			),
+		);
+		stubFetch(ciphertext);
+		const view = render(() => (
+			<EncryptedImageProbe file={file} mimetype="image/svg+xml" />
+		));
+		await waitFor(() => {
+			const img = view.container.querySelector("img");
+			expect(img?.src).toMatch(/^data:image\/svg\+xml;base64,/);
+			expect(img?.naturalWidth).toBe(16);
+		});
+	});
+});
+
 describe("encrypted MediaAudio", () => {
 	it("decrypts on load and renders the plaintext as a blob URL", async () => {
 		const { file, ciphertext } = await encryptAttachment(
@@ -254,6 +293,7 @@ describe("encrypted MediaAudio", () => {
 				httpUrl="https://hs.example/cipher"
 				file={file}
 				mimetype="audio/mpeg"
+				size={null}
 				label="song.mp3"
 				isEncrypted={true}
 			/>
@@ -265,6 +305,496 @@ describe("encrypted MediaAudio", () => {
 		const audio = (await findByLabelText("song.mp3")) as HTMLAudioElement;
 		expect(audio.getAttribute("src")).toMatch(/^blob:/);
 	});
+});
+
+// The `src` isn't a video, so pressing play makes Chromium raise a genuine load
+// error, as it does when a server without Range support can't stream the file.
+describe("plain media that can't be streamed", () => {
+	const url = "data:video/mp4,unplayable";
+	const absoluteUrl = "https://example.com/_matrix/media/v3/download/x/clip";
+
+	function renderVideo(
+		overrides: {
+			size?: number | null;
+			mimetype?: string;
+			dims?: [number, number];
+		} = {},
+	) {
+		const [src, setSrc] = createSignal(url);
+		const [label, setLabel] = createSignal("clip.webm");
+		const [mimetype, setMimetype] = createSignal(
+			overrides.mimetype ?? "video/webm",
+		);
+		const view = render(() => (
+			<MediaVideo
+				httpUrl={src()}
+				file={null}
+				mimetype={mimetype()}
+				size={overrides.size ?? null}
+				posterUrl={null}
+				label={label()}
+				isEncrypted={false}
+				reserveWidth={overrides.dims?.[0] ?? 1280}
+				reserveHeight={overrides.dims?.[1] ?? 720}
+			/>
+		));
+		const video = () => view.container.querySelector("video");
+		const pressPlay = (): void => {
+			const el = video();
+			if (!el) throw new Error("no player");
+			el.muted = true;
+			el.play().catch(() => {});
+		};
+		return { ...view, video, pressPlay, setSrc, setLabel, setMimetype };
+	}
+
+	/** A fetch that stays pending until aborted, recording its signals. */
+	function stubPendingFetch(): AbortSignal[] {
+		const signals: AbortSignal[] = [];
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(
+				(_url: string, init: RequestInit) =>
+					new Promise((_resolve, reject) => {
+						const signal = init.signal;
+						if (!signal) throw new Error("Missing cancellation signal");
+						signals.push(signal);
+						signal.addEventListener("abort", () => reject(signal.reason));
+					}),
+			),
+		);
+		return signals;
+	}
+
+	it("downloads and plays the whole file, only after play is pressed", async () => {
+		const clip = videoFixture();
+		const fetchMock = vi.fn(async () => new Response(clip));
+		vi.stubGlobal("fetch", fetchMock);
+		const view = renderVideo({ size: clip.size });
+		const before = view.video()?.getBoundingClientRect();
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(fetchMock).not.toHaveBeenCalled();
+
+		view.pressPlay();
+		await waitFor(() => expect(view.video()?.src).toMatch(/^blob:/));
+		await waitFor(() => expect(view.video()?.videoWidth).toBe(1280));
+		await waitFor(() => expect(view.video()?.currentTime).toBeGreaterThan(0));
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		// The player's box is the same before and after the swap.
+		const after = view.video()?.getBoundingClientRect();
+		expect(after?.width).toBe(before?.width);
+		expect(after?.height).toBe(before?.height);
+		expect(before && before.width / before.height).toBeCloseTo(16 / 9, 1);
+	});
+
+	it("never gives the blob a document type from the event", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response(videoFixture())),
+		);
+		const mint = vi.spyOn(URL, "createObjectURL");
+		const view = renderVideo({ mimetype: "text/html" });
+		view.pressPlay();
+		await waitFor(() => expect(mint).toHaveBeenCalled());
+		const blob = mint.mock.calls[0]?.[0];
+		expect(blob).toBeInstanceOf(Blob);
+		// The response's own type stands in for the refused one.
+		expect((blob as Blob).type).toBe("video/webm");
+	});
+
+	it("doesn't start playing something the user had paused", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response(videoFixture())),
+		);
+		const view = renderVideo();
+		const el = view.video();
+		if (!el) throw new Error("no player");
+		el.muted = true;
+		expect(el.paused).toBe(true);
+		fireEvent.error(el);
+		await waitFor(() => expect(view.video()?.src).toMatch(/^blob:/));
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(view.video()?.paused).toBe(true);
+	});
+
+	it("shows an unclipped focus outline on the player", () => {
+		const view = renderVideo();
+		const box = view.video()?.parentElement;
+		if (!box) throw new Error("no player");
+		expect(getComputedStyle(box).overflow).toBe("visible");
+	});
+
+	it.each<[number, number]>([
+		[1, 1],
+		[1, 1000],
+		[300, 300],
+	])(
+		"stays usable and adopts the real size when the event claims %ix%i",
+		async (w, h) => {
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async () => new Response(videoFixture())),
+			);
+			const view = renderVideo({ dims: [w, h] });
+			const before = view.video()?.getBoundingClientRect();
+			expect(before?.width).toBeGreaterThanOrEqual(64);
+			expect(before?.height).toBeGreaterThanOrEqual(64);
+			view.pressPlay();
+			await waitFor(() => expect(view.video()?.videoWidth).toBe(1280));
+			await waitFor(() => {
+				const r = view.video()?.getBoundingClientRect();
+				expect(r && r.width / r.height).toBeCloseTo(16 / 9, 1);
+			});
+		},
+	);
+
+	it("lets a file too large to download go back to streaming", async () => {
+		const fetchMock = vi.fn();
+		vi.stubGlobal("fetch", fetchMock);
+		const view = renderVideo({ size: MAX_FALLBACK_BYTES + 1 });
+		const el = view.video();
+		if (!el) throw new Error("no player");
+		// Metadata had loaded, so this file streams; the connection broke.
+		Object.defineProperty(el, "duration", { value: 600 });
+		fireEvent.error(el);
+		await view.findByText("Couldn't load this video.");
+		fireEvent.click(view.getByRole("button", { name: "Try again" }));
+		expect(view.video()?.getAttribute("src")).toBe(url);
+		// Still offline: the retry fails before metadata, which must not turn
+		// into a dead end or a claim that the file can't be streamed.
+		expect(await view.findByText("Couldn't load this video.")).toBeTruthy();
+		expect(view.getByRole("button", { name: "Try again" })).toBeTruthy();
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("refuses an oversized response before reading its body", async () => {
+		const pull = vi.fn();
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(
+				async () =>
+					new Response(new ReadableStream({ pull }, { highWaterMark: 0 }), {
+						headers: { "Content-Length": String(MAX_FALLBACK_BYTES + 1) },
+					}),
+			),
+		);
+		const view = renderVideo();
+		view.pressPlay();
+		await view.findByText(/too large to play here/);
+		expect(pull).not.toHaveBeenCalled();
+	});
+
+	it("offers a retry when the download fails, and the retry plays", async () => {
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(new Response(null, { status: 502 }))
+			.mockResolvedValue(new Response(videoFixture()));
+		vi.stubGlobal("fetch", fetchMock);
+		const view = renderVideo();
+		view.pressPlay();
+		const retry = await view.findByRole("button", { name: "Try again" });
+		expect(view.getByText("Couldn't load this video.")).toBeTruthy();
+		fireEvent.click(retry);
+		await waitFor(() => expect(view.video()?.videoWidth).toBe(1280));
+	});
+
+	it("offers the file when the browser can't play even the whole download", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response("not a video")),
+		);
+		const view = renderVideo();
+		view.pressPlay();
+		await view.findByText(/can't be played here/);
+		expect(view.getByRole("button", { name: /Download clip/ })).toBeTruthy();
+		expect(view.queryByRole("button", { name: "Try again" })).toBeNull();
+	});
+
+	it("doesn't start a download the event says is too large", async () => {
+		const fetchMock = vi.fn();
+		vi.stubGlobal("fetch", fetchMock);
+		const view = renderVideo({ size: MAX_FALLBACK_BYTES + 1 });
+		view.pressPlay();
+		await view.findByText(/too large to play here/);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("stops a download that outgrows the limit despite a small claimed size", async () => {
+		const chunk = new Uint8Array(MAX_FALLBACK_BYTES / 4);
+		const cancelled = vi.fn();
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(
+				async (_url: string, init: RequestInit) =>
+					new Response(
+						new ReadableStream({
+							start: () =>
+								init.signal?.addEventListener("abort", cancelled, {
+									once: true,
+								}),
+							pull: (controller) => controller.enqueue(chunk),
+						}),
+					),
+			),
+		);
+		const view = renderVideo({ size: 10 });
+		view.pressPlay();
+		await view.findByText(/too large to play here/);
+		expect(cancelled).toHaveBeenCalled();
+	});
+
+	it("cancels on a new file or unmount, but not on an unrelated refresh", async () => {
+		const signals = stubPendingFetch();
+		const view = renderVideo();
+		view.pressPlay();
+		await waitFor(() => expect(signals).toHaveLength(1));
+		expect(view.getByRole("status").textContent).toContain("Loading video");
+
+		view.setLabel("renamed.webm");
+		expect(signals[0]?.aborted).toBe(false);
+
+		view.setSrc(`${url}2`);
+		expect(signals[0]?.aborted).toBe(true);
+		await waitFor(() => expect(view.queryByRole("status")).toBeNull());
+
+		view.pressPlay();
+		await waitFor(() => expect(signals).toHaveLength(2));
+		const detached = view.video();
+		view.unmount();
+		expect(signals[1]?.aborted).toBe(true);
+		if (!detached) throw new Error("no player");
+		fireEvent.error(detached);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(signals).toHaveLength(2);
+	});
+
+	it("can play again after an edit changes only the type mid-download", async () => {
+		const signals = stubPendingFetch();
+		const view = renderVideo();
+		view.pressPlay();
+		await waitFor(() => expect(signals).toHaveLength(1));
+		view.setMimetype("video/mp4");
+		expect(signals[0]?.aborted).toBe(true);
+		await waitFor(() => expect(view.queryByRole("status")).toBeNull());
+		view.pressPlay();
+		await waitFor(() => expect(signals).toHaveLength(2));
+	});
+
+	it("doesn't stream behind the overlay while a retry downloads", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response(null, { status: 502 })),
+		);
+		const view = renderVideo();
+		view.pressPlay();
+		const retry = await view.findByRole("button", { name: "Try again" });
+		stubPendingFetch();
+		fireEvent.click(retry);
+		await view.findByRole("status");
+		expect(view.video()?.hasAttribute("src")).toBe(false);
+		expect(view.video()?.autoplay).toBe(false);
+	});
+
+	it("ignores a replaced player when the file is edited after a failure", async () => {
+		const fetchMock = vi.fn(async () => new Response(null, { status: 502 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const view = renderVideo();
+		const replaced = view.video();
+		if (!replaced) throw new Error("no player");
+		view.pressPlay();
+		await view.findByRole("button", { name: "Try again" });
+		view.setSrc(`${url}2`);
+		await waitFor(() => expect(view.video()).not.toBeNull());
+		fireEvent.error(replaced);
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(view.video()?.autoplay).toBe(false);
+	});
+
+	it("cancels a download and lets play start it again", async () => {
+		const signals = stubPendingFetch();
+		const view = renderVideo();
+		view.pressPlay();
+		const cancel = await view.findByRole("button", { name: "Cancel" });
+		cancel.focus();
+		fireEvent.click(cancel);
+		expect(signals[0]?.aborted).toBe(true);
+		expect(view.queryByRole("status")).toBeNull();
+		expect(document.activeElement).toBe(view.video());
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(signals).toHaveLength(1);
+		view.pressPlay();
+		await waitFor(() => expect(signals).toHaveLength(2));
+	});
+
+	it("keeps keyboard focus as the failure card and player trade places", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response(null, { status: 502 })),
+		);
+		const view = renderVideo();
+		view.video()?.focus();
+		view.pressPlay();
+		const retry = await view.findByRole("button", { name: "Try again" });
+		await waitFor(() =>
+			expect(document.activeElement?.contains(retry)).toBe(true),
+		);
+		expect(document.activeElement).not.toBe(document.body);
+		stubPendingFetch();
+		retry.focus();
+		fireEvent.click(retry);
+		await waitFor(() => expect(view.video()).not.toBeNull());
+		await waitFor(() => expect(document.activeElement).toBe(view.video()));
+	});
+
+	it.each([
+		["finishes", 200],
+		["fails", 502],
+	])(
+		"keeps focus when a download %s while Cancel is focused",
+		async (_name, status) => {
+			let release!: (r: Response) => void;
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(
+					() =>
+						new Promise<Response>((resolve) => {
+							release = resolve;
+						}),
+				),
+			);
+			const view = renderVideo();
+			view.pressPlay();
+			(await view.findByRole("button", { name: "Cancel" })).focus();
+			await waitFor(() => expect(release).toBeTruthy());
+			release(new Response(status === 200 ? videoFixture() : null, { status }));
+			await waitFor(() => expect(view.queryByRole("status")).toBeNull());
+			await waitFor(() => {
+				const active = document.activeElement;
+				if (status === 200) expect(active).toBe(view.video());
+				else
+					expect(
+						active?.contains(view.getByRole("button", { name: "Try again" })),
+					).toBe(true);
+				expect(active).not.toBe(document.body);
+			});
+		},
+	);
+
+	it("rewinds instead of removing a player that breaks partway", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response(videoFixture())),
+		);
+		const view = renderVideo();
+		view.pressPlay();
+		await waitFor(() => expect(view.video()?.currentTime).toBeGreaterThan(0));
+		const el = view.video();
+		if (!el) throw new Error("no player");
+		fireEvent.error(el);
+		expect(view.video()).toBe(el);
+		expect(el.src).toMatch(/^blob:/);
+		expect(el.currentTime).toBe(0);
+		view.pressPlay();
+		await waitFor(() => expect(el.currentTime).toBeGreaterThan(0));
+	});
+
+	it("doesn't let a retry cancel a save in progress", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response(null, { status: 502 })),
+		);
+		const view = renderVideo();
+		view.pressPlay();
+		const retry = await view.findByRole("button", { name: "Try again" });
+		const signals = stubPendingFetch();
+		fireEvent.click(view.getByRole("button", { name: /Download clip/ }));
+		await waitFor(() => expect(signals).toHaveLength(1));
+		expect(retry.hasAttribute("disabled")).toBe(true);
+	});
+
+	it("reserves the size it will play at for a very wide video", () => {
+		const view = renderVideo({ dims: [1920, 300] });
+		const r = view.video()?.getBoundingClientRect();
+		expect(r?.width).toBeCloseTo(384, 0);
+		expect(r?.height).toBeCloseTo(64, 0);
+	});
+
+	it("authenticates the download as the owning client", async () => {
+		const fetchMock = vi.fn(
+			async (_url: string, _init: RequestInit) => new Response(videoFixture()),
+		);
+		vi.stubGlobal("fetch", fetchMock);
+		const view = renderVideo();
+		view.setSrc(absoluteUrl);
+		// The real host is irrelevant: raise the failure directly.
+		const el = view.video();
+		if (!el) throw new Error("no player");
+		fireEvent.error(el);
+		await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+		const [requested, init] = fetchMock.mock.calls[0] ?? [];
+		expect(requested).toContain("/_matrix/client/v1/media/download/");
+		expect(new Headers(init?.headers).get("Authorization")).toBe(
+			"Bearer test-token",
+		);
+	});
+
+	it("gives audio the same fallback", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response(videoFixture())),
+		);
+		const view = render(() => (
+			<MediaAudio
+				httpUrl={url}
+				file={null}
+				mimetype="audio/mp4"
+				size={null}
+				label="song.m4a"
+				isEncrypted={false}
+			/>
+		));
+		const audio = view.container.querySelector("audio");
+		if (!audio) throw new Error("no player");
+		audio.focus();
+		fireEvent.error(audio);
+		await waitFor(() =>
+			expect(view.container.querySelector("audio")?.src).toMatch(/^blob:/),
+		);
+		expect(document.activeElement).toBe(audio);
+	});
+});
+
+it("starts a replacement encrypted audio file from the beginning", async () => {
+	const { file, ciphertext } = await encryptAttachment(
+		new Uint8Array(await videoFixture().arrayBuffer()),
+	);
+	stubFetch(ciphertext);
+	const [src, setSrc] = createSignal("https://hs.example/one");
+	const view = render(() => (
+		<MediaAudio
+			httpUrl={src()}
+			file={file}
+			mimetype="audio/webm"
+			size={null}
+			label="song"
+			isEncrypted={true}
+		/>
+	));
+	const load = async (): Promise<HTMLAudioElement> => {
+		fireEvent.click(await view.findByLabelText("Load audio: song"));
+		return (await view.findByLabelText("song")) as HTMLAudioElement;
+	};
+	const first = await load();
+	Object.defineProperty(first, "currentTime", { value: 1.5 });
+	fireEvent.error(first);
+	setSrc("https://hs.example/two");
+	const second = await load();
+	const seek = vi.fn();
+	Object.defineProperty(second, "currentTime", { get: () => 0, set: seek });
+	fireEvent(second, new Event("loadedmetadata"));
+	expect(seek).not.toHaveBeenCalled();
 });
 
 describe("encrypted MediaFile", () => {

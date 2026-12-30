@@ -73,6 +73,7 @@ export function buildMediaContent(
 		caption,
 		width,
 		height,
+		durationMs,
 		thumbnail,
 		replyTo,
 	} = args;
@@ -84,6 +85,9 @@ export function buildMediaContent(
 	const info: MediaInfo = { mimetype, size };
 	if (typeof width === "number" && width > 0) info.w = width;
 	if (typeof height === "number" && height > 0) info.h = height;
+	if (typeof durationMs === "number" && durationMs > 0) {
+		info.duration = durationMs;
+	}
 	if (thumbnail) {
 		assertExactlyOneSource(thumbnail.file, thumbnail.contentUri, "thumbnail");
 		// Encrypted thumbnail → `thumbnail_file`; cleartext → `thumbnail_url`.

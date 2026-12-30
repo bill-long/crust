@@ -1066,6 +1066,7 @@ const TimelineItem: Component<{
 															httpUrl={ev.mediaFullUrl}
 															file={ev.mediaEncryptedFile}
 															mimetype={ev.mediaMimetype}
+															size={ev.mediaSize}
 															posterUrl={ev.mediaPosterUrl}
 															thumbnailUrl={ev.mediaThumbnailUrl}
 															thumbnailFile={ev.mediaThumbnailFile}
@@ -1084,6 +1085,7 @@ const TimelineItem: Component<{
 																	httpUrl={ev.mediaFullUrl}
 																	file={ev.mediaEncryptedFile}
 																	mimetype={ev.mediaMimetype}
+																	size={ev.mediaSize}
 																	label={ev.mediaFilename || "Audio"}
 																	isEncrypted={ev.mediaIsEncrypted}
 																/>

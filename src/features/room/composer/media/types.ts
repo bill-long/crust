@@ -31,7 +31,7 @@ export interface PendingAttachment {
 	caption: string;
 	/**
 	 * Optional caller-provided intrinsic dimensions. The upload path probes
-	 * images itself, so these are only a fallback and are not populated by the
+	 * images and videos itself, so these are only a fallback and are not populated by the
 	 * queue today.
 	 */
 	width?: number;
@@ -49,7 +49,7 @@ export interface PendingAttachment {
 export interface MediaInfo {
 	w?: number;
 	h?: number;
-	/** Playback length in ms (audio/voice). */
+	/** Playback length in ms (video/voice). */
 	duration?: number;
 	mimetype: string;
 	size: number;
@@ -85,6 +85,8 @@ export interface BuildMediaContentArgs {
 	caption?: string;
 	width?: number;
 	height?: number;
+	/** Playback length of a video; voice notes carry theirs in `voice`. */
+	durationMs?: number;
 	thumbnail?: {
 		/** mxc:// of the cleartext thumbnail; mutually exclusive with `file`. */
 		contentUri?: string;

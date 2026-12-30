@@ -4,7 +4,7 @@ import { sanitizeFilename } from "../../../../lib/filename";
 import { formatBytes } from "../../../../lib/formatBytes";
 import type { TimelineEvent } from "../../timeline/useTimeline";
 import { type EncryptedFile, encryptAttachment } from "./attachmentCrypto";
-import { inspectImage, type Thumbnail } from "./imageProcessing";
+import { inspectImage, inspectVideo, type Thumbnail } from "./imageProcessing";
 import { buildMediaContent, classifyFile } from "./mediaContent";
 import type { PendingAttachment } from "./types";
 
@@ -116,7 +116,7 @@ export async function uploadBlob(
 
 /**
  * Upload a single queued attachment and send it as the appropriate media
- * event. For images this probes dimensions and generates a thumbnail; the full
+ * event. For images and videos this probes dimensions and generates a thumbnail; the full
  * file is uploaded first and the thumbnail only after it succeeds (best-effort),
  * so a failed full upload can't orphan a thumbnail on the server. In encrypted
  * rooms the file (and thumbnail) bytes are AES-256-CTR encrypted and the event
@@ -141,18 +141,29 @@ export async function uploadAndSend(
 	const kind = attachment.kind;
 	const filename = sanitizeFilename(file.name);
 
-	// Image-only: decode once for intrinsic dimensions + an optional thumbnail
-	// blob. Best-effort — a decode failure still sends the full image (without
+	// Image/video: decode once for intrinsic dimensions + an optional thumbnail
+	// blob. Best-effort - a decode failure still sends the full file (without
 	// w/h or thumbnail). We don't upload the thumbnail yet; the full file goes
 	// first so a failed full upload can't orphan a thumbnail MXC.
 	let width = attachment.width;
 	let height = attachment.height;
+	let durationMs: number | undefined;
 	let thumbnail: Thumbnail | null = null;
 	if (kind === "image") {
 		try {
 			const inspection = await inspectImage(file);
 			width = inspection.width;
 			height = inspection.height;
+			thumbnail = inspection.thumbnail;
+		} catch {
+			thumbnail = null;
+		}
+	} else if (kind === "video") {
+		try {
+			const inspection = await inspectVideo(file);
+			width = inspection.width;
+			height = inspection.height;
+			durationMs = inspection.durationMs ?? undefined;
 			thumbnail = inspection.thumbnail;
 		} catch {
 			thumbnail = null;
@@ -196,6 +207,7 @@ export async function uploadAndSend(
 		caption: attachment.caption,
 		...(width !== undefined ? { width } : {}),
 		...(height !== undefined ? { height } : {}),
+		...(durationMs !== undefined ? { durationMs } : {}),
 		...(thumbnail && thumbUploaded
 			? {
 					thumbnail: {
