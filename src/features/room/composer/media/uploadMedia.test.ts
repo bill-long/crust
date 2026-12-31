@@ -1,6 +1,7 @@
 import type { MatrixClient } from "matrix-js-sdk";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockClient, createMockRoom } from "../../../../test/mockClient";
+import { inspectVideo } from "./imageProcessing";
 import type { PendingAttachment } from "./types";
 import { uploadAndSend, uploadEventImage, validateSize } from "./uploadMedia";
 
@@ -14,6 +15,17 @@ vi.mock("./imageProcessing", () => ({
 			blob: new Blob(["thumb"], { type: "image/jpeg" }),
 			width: 800,
 			height: 600,
+			mimetype: "image/jpeg",
+		},
+	}),
+	inspectVideo: vi.fn().mockResolvedValue({
+		width: 1280,
+		height: 720,
+		durationMs: 44000,
+		thumbnail: {
+			blob: new Blob(["frame"], { type: "image/jpeg" }),
+			width: 800,
+			height: 450,
 			mimetype: "image/jpeg",
 		},
 	}),
@@ -175,6 +187,49 @@ describe("uploadAndSend", () => {
 		expect(info.thumbnail_url).toBe("mxc://srv/thumb");
 		expect(client.sendMessage).toHaveBeenCalledWith(ROOM, null, content);
 		expect(progress.at(-1)).toBe(1);
+	});
+
+	it("sends a video with its dimensions, duration and poster", async () => {
+		const { client } = setup();
+		const upload = client.uploadContent as ReturnType<typeof vi.fn>;
+		upload
+			.mockResolvedValueOnce({ content_uri: "mxc://srv/full" })
+			.mockResolvedValueOnce({ content_uri: "mxc://srv/poster" });
+		const file = new File([new Uint8Array(50)], "clip.mp4", {
+			type: "video/mp4",
+		});
+		const content = (await uploadAndSend(
+			client,
+			ROOM,
+			attachment(file, "video"),
+		)) as unknown as Record<string, unknown>;
+
+		expect(content).toMatchObject({
+			msgtype: "m.video",
+			url: "mxc://srv/full",
+			info: {
+				w: 1280,
+				h: 720,
+				duration: 44000,
+				thumbnail_url: "mxc://srv/poster",
+				thumbnail_info: { w: 800, h: 450, mimetype: "image/jpeg" },
+			},
+		});
+	});
+
+	it("still sends a video the browser can't decode", async () => {
+		const { client } = setup();
+		vi.mocked(inspectVideo).mockRejectedValueOnce(new Error("no codec"));
+		const file = new File([new Uint8Array(50)], "clip.mkv", {
+			type: "video/x-matroska",
+		});
+		const content = (await uploadAndSend(
+			client,
+			ROOM,
+			attachment(file, "video"),
+		)) as unknown as Record<string, unknown>;
+		expect(content.msgtype).toBe("m.video");
+		expect(content.info).toEqual({ mimetype: "video/x-matroska", size: 50 });
 	});
 
 	it("sends a non-image file as m.file without a thumbnail", async () => {

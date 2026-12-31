@@ -21,6 +21,8 @@ export const MediaFile: Component<{
 	size: number | null;
 	/** Authoritative: when true, `httpUrl` is ciphertext and must be decrypted, never linked directly. */
 	isEncrypted: boolean;
+	/** Told when a download starts and ends, for a parent that could unmount it. */
+	onBusyChange?: (busy: boolean) => void;
 }> = (props) => {
 	const fetchMedia = createMediaFetcher(useClient().client);
 	const abort = new AbortController();
@@ -59,6 +61,7 @@ export const MediaFile: Component<{
 			return;
 		}
 		setBusy(true);
+		props.onBusyChange?.(true);
 		try {
 			const res = await fetchMedia(url, abort.signal);
 			let blob: Blob;
@@ -77,6 +80,7 @@ export const MediaFile: Component<{
 			if (!abort.signal.aborted) setError("Couldn't download file.");
 		} finally {
 			setBusy(false);
+			props.onBusyChange?.(false);
 		}
 	};
 

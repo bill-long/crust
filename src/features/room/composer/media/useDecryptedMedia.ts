@@ -5,6 +5,7 @@ import {
 	createSignal,
 	onCleanup,
 } from "solid-js";
+import { mediaBlobType, SVG_TYPE } from "../../../../lib/mediaBlobType";
 import { decryptAttachment, type EncryptedFileInfo } from "./attachmentCrypto";
 
 /**
@@ -13,7 +14,10 @@ import { decryptAttachment, type EncryptedFileInfo } from "./attachmentCrypto";
  * decrypt error). We never expose ciphertext as a URL.
  */
 export interface DecryptedMedia {
-	/** Object URL of the decrypted blob, or null while loading / on failure. */
+	/**
+	 * URL of the decrypted media, or null while loading / on failure: an object
+	 * URL, except for SVG, which gets an opaque-origin data URL.
+	 */
 	url: () => string | null;
 	/**
 	 * The decrypted Blob itself, or null while loading / on failure. Lets a
@@ -26,7 +30,16 @@ export interface DecryptedMedia {
 	failed: () => boolean;
 }
 
-type DecryptState = { blob: Blob } | { failed: true };
+type DecryptState = { blob: Blob; dataUrl?: string } | { failed: true };
+
+function readAsDataUrl(blob: Blob): Promise<string> {
+	return new Promise((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => resolve(reader.result as string);
+		reader.onerror = () => reject(reader.error);
+		reader.readAsDataURL(blob);
+	});
+}
 
 /**
  * Download a ciphertext URL, verify + decrypt it, and expose a blob object URL
@@ -81,11 +94,14 @@ export function createDecryptedObjectUrl(
 			if (!res.ok) return { failed: true };
 			const ciphertext = await res.arrayBuffer();
 			const plaintext = await decryptAttachment(ciphertext, src.file);
+			if (src.mimetype?.split(";")[0]?.trim().toLowerCase() === SVG_TYPE) {
+				// SVG only renders under its own type, and an object URL of that type
+				// could be opened as a scriptable document on the app's origin.
+				const blob = new Blob([plaintext], { type: SVG_TYPE });
+				return { blob, dataUrl: await readAsDataUrl(blob) };
+			}
 			return {
-				blob: new Blob(
-					[plaintext],
-					src.mimetype ? { type: src.mimetype } : undefined,
-				),
+				blob: new Blob([plaintext], { type: mediaBlobType(src.mimetype) }),
 			};
 		} catch {
 			return { failed: true };
@@ -108,7 +124,8 @@ export function createDecryptedObjectUrl(
 	// unmount and the final value.
 	createEffect(() => {
 		const s = current();
-		const next = s && "blob" in s ? URL.createObjectURL(s.blob) : null;
+		const next =
+			s && "blob" in s ? (s.dataUrl ?? URL.createObjectURL(s.blob)) : null;
 		setUrl((prev) => {
 			if (prev) URL.revokeObjectURL(prev);
 			return next;

@@ -9,12 +9,15 @@ import {
 } from "solid-js";
 import type { EncryptedFileInfo } from "../composer/media/attachmentCrypto";
 import { createDecryptedObjectUrl } from "../composer/media/useDecryptedMedia";
+import { MediaDownloadOverlay, MediaPlaybackFailure } from "./MediaFallbackUi";
+import { isPlaybackFailure, useMediaFallback } from "./useMediaFallback";
 
 /**
  * Timeline render of a received `m.audio`.
  *
  * Plain audio uses a native `<audio controls>` pointed at the media URL (the
- * browser fetches lazily). Encrypted audio is click-to-load: a labelled
+ * browser fetches lazily); if streaming fails, {@link useMediaFallback} plays a
+ * full download instead. Encrypted audio is click-to-load: a labelled
  * placeholder with a "Load audio" button is shown until the user clicks, then
  * {@link createDecryptedObjectUrl} downloads + verifies + decrypts the
  * ciphertext and the player renders the decrypted blob. A malformed descriptor
@@ -29,6 +32,8 @@ export const MediaAudio: Component<{
 	httpUrl: string | null;
 	file: EncryptedFileInfo | null;
 	mimetype: string | null;
+	/** Sender-supplied file size in bytes, or null when absent. */
+	size: number | null;
 	/** Accessible name / displayed filename for the player. */
 	label: string;
 	/** Authoritative: when true, `httpUrl` is ciphertext and must be decrypted. */
@@ -57,23 +62,14 @@ export const MediaAudio: Component<{
 		() => props.mimetype,
 	);
 
+	const fallback = useMediaFallback({
+		httpUrl: () => (props.isEncrypted ? null : props.httpUrl),
+		mimetype: () => props.mimetype,
+		size: () => props.size,
+	});
+
 	const rowClass =
 		"mt-1 flex h-12 max-w-[min(100%,28rem)] items-center gap-2 rounded bg-surface-2 px-3";
-
-	const audioEl = (src: string, autoplay: boolean) => (
-		// biome-ignore lint/a11y/useMediaCaption: received audio has no caption track.
-		<audio
-			controls
-			autoplay={autoplay}
-			// `none`: a timeline of many plain audio messages shouldn't each fetch
-			// metadata on render. The decrypted (autoplay) path already holds the
-			// blob, so this only gates the plain, not-yet-played case.
-			preload="none"
-			src={src}
-			aria-label={props.label}
-			class="mt-1 block h-12 w-full max-w-[min(100%,28rem)]"
-		/>
-	);
 
 	return (
 		<Show
@@ -87,7 +83,37 @@ export const MediaAudio: Component<{
 						</div>
 					}
 				>
-					{(url) => audioEl(url(), false)}
+					<Show
+						when={!isPlaybackFailure(fallback.phase())}
+						fallback={
+							<MediaPlaybackFailure
+								kind="audio"
+								fallback={fallback}
+								httpUrl={props.httpUrl}
+								mimetype={props.mimetype}
+								filename={props.label}
+								size={props.size}
+							/>
+						}
+					>
+						<div class="relative mt-1 h-12 w-full max-w-[min(100%,28rem)]">
+							{/* biome-ignore lint/a11y/useMediaCaption: received audio has no caption track. */}
+							<audio
+								ref={fallback.focusRef}
+								controls
+								// `none`: a timeline of many audio messages shouldn't each
+								// fetch metadata on render.
+								preload="none"
+								autoplay={fallback.autoplay()}
+								src={fallback.src() ?? undefined}
+								onError={fallback.onError}
+								onLoadedMetadata={fallback.onLoadedMetadata}
+								aria-label={props.label}
+								class="block h-12 w-full"
+							/>
+							<MediaDownloadOverlay kind="audio" fallback={fallback} />
+						</div>
+					</Show>
 				</Show>
 			}
 		>
@@ -99,7 +125,18 @@ export const MediaAudio: Component<{
 					</div>
 				</Match>
 				{/* Decrypted blob ready → play it. */}
-				<Match when={media.url()}>{(url) => audioEl(url(), true)}</Match>
+				<Match when={media.url()}>
+					{(url) => (
+						// biome-ignore lint/a11y/useMediaCaption: received audio has no caption track.
+						<audio
+							controls
+							autoplay
+							src={url()}
+							aria-label={props.label}
+							class="mt-1 block h-12 w-full max-w-[min(100%,28rem)]"
+						/>
+					)}
+				</Match>
 				{/* Decrypting after the load click. */}
 				<Match when={activated()}>
 					<div

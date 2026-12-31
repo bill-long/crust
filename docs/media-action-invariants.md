@@ -25,13 +25,18 @@ tests that merely restate the implementation.
   finishes after cancellation, close that specific window. Failed initialization
   also cleans up its window. Successfully opened independent previews outlive
   the initiating lightbox; closing it only cancels unfinished work.
+- Do not assume the homeserver honors HTTP Range requests: Continuwuity answers
+  them with a full 200, so media whose index is at the end cannot stream. Plain
+  video and audio fall back to a bounded whole-file download, and only after the
+  user presses play (`useMediaFallback.ts`).
 
 ## Preview security
 
 Render untrusted bytes as an image, not document markup. Test what happens when
 users open the image URL itself as a document, including through the context menu:
 SVG scripting being disabled inside an image element does not make an app-origin
-Blob URL safe to navigate to. Browser previews use opaque-origin data URLs;
+Blob URL safe to navigate to. Type such blobs with `mediaBlobType`, never with
+the event's raw MIME type. Browser previews use opaque-origin data URLs;
 native previews have no app origin or privileged IPC access. Cleanup commands
 must not allow a preview to close unrelated windows.
 
@@ -61,6 +66,7 @@ at every layer.
 | --- | --- |
 | Account/token ownership, origin restriction, no downgrade on probe/auth failure | [media.test.ts](../src/client/media.test.ts) |
 | File and lightbox actions with legacy media disabled; duplicate clicks; cancellation vs unrelated refresh; visible preview errors | [MediaMessage.browser.test.tsx](../src/features/room/timeline/MediaMessage.browser.test.tsx) |
+| Playback when streaming fails: download only after play, size limit on received bytes, cancellation, blob type, retry | [MediaMessage.browser.test.tsx](../src/features/room/timeline/MediaMessage.browser.test.tsx) |
 | Popup reservation/cleanup, SVG document origin, delayed native creation after cancellation | [imagePreview.browser.test.ts](../src/app/imagePreview.browser.test.ts) |
 | Actual Windows decoding, opaque origin, IPC restrictions, cleanup and main-window protection | [check-native-media.mjs](../scripts/check-native-media.mjs); build/run instructions in [desktop README](../desktop/README.md#authenticated-image-previews) |
 | Authenticated bytes in the archive, missing encryption keys, no partial archive after abort | [exportRoom.test.ts](../src/features/room/export/exportRoom.test.ts) |

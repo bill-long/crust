@@ -20,6 +20,7 @@ import { uploadAndSend } from "./uploadMedia";
 const THUMB_BYTES = vi.hoisted(() => new Uint8Array([10, 20, 30, 40, 50]));
 vi.mock("./imageProcessing", () => ({
 	THUMBNAIL_MAX: { w: 800, h: 600 },
+	inspectVideo: vi.fn(),
 	inspectImage: vi.fn().mockResolvedValue({
 		width: 1600,
 		height: 1200,

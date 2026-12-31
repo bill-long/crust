@@ -9,15 +9,19 @@ import {
 } from "solid-js";
 import type { EncryptedFileInfo } from "../composer/media/attachmentCrypto";
 import { createDecryptedObjectUrl } from "../composer/media/useDecryptedMedia";
+import { MediaDownloadOverlay, MediaPlaybackFailure } from "./MediaFallbackUi";
+import { isPlaybackFailure, useMediaFallback } from "./useMediaFallback";
 
 const MAX_W = 384;
 const MAX_H = 256;
+const MIN_BOX = 64;
 
 /**
  * Timeline render of a received `m.video`.
  *
  * Plain videos use a native `<video controls>` pointed at the media URL, with
  * the cleartext `thumbnail_url` as a poster; the browser only fetches on play.
+ * If streaming fails, {@link useMediaFallback} plays a full download instead.
  *
  * Encrypted videos can't stream — the whole file must be downloaded to decrypt
  * it — so they're click-to-load: a reserved placeholder with a play button is
@@ -41,6 +45,8 @@ export const MediaVideo: Component<{
 	httpUrl: string | null;
 	file: EncryptedFileInfo | null;
 	mimetype: string | null;
+	/** Sender-supplied file size in bytes, or null when absent. */
+	size: number | null;
 	/** Cleartext poster URL (plain video only); null otherwise. */
 	posterUrl: string | null;
 	/**
@@ -61,6 +67,9 @@ export const MediaVideo: Component<{
 	reserveHeight: number | null;
 }> = (props) => {
 	const [activated, setActivated] = createSignal(false);
+	const [natural, setNatural] = createSignal<{ w: number; h: number } | null>(
+		null,
+	);
 
 	// Reset the click-to-load gate if the underlying media changes (e.g. an edit
 	// rewrites the attachment while this component instance is reused), so a new
@@ -72,7 +81,10 @@ export const MediaVideo: Component<{
 		on(
 			() =>
 				`${props.httpUrl}|${props.file?.iv ?? ""}|${props.file?.key.k ?? ""}|${props.file?.hashes.sha256 ?? ""}|${props.mimetype ?? ""}`,
-			() => setActivated(false),
+			() => {
+				setActivated(false);
+				setNatural(null);
+			},
 			{ defer: true },
 		),
 	);
@@ -85,6 +97,12 @@ export const MediaVideo: Component<{
 		() => props.mimetype,
 	);
 
+	const fallback = useMediaFallback({
+		httpUrl: () => (props.isEncrypted ? null : props.httpUrl),
+		mimetype: () => props.mimetype,
+		size: () => props.size,
+	});
+
 	// Encrypted poster: decrypt the thumbnail eagerly (not gated on the play
 	// click — the poster is shown *before* play) so the placeholder and the
 	// playing <video> can use a real frame. Best-effort and fail-open: on any
@@ -96,22 +114,46 @@ export const MediaVideo: Component<{
 		() => props.thumbnailMimetype ?? null,
 	);
 
-	// Reserve the same box the player will occupy, scaling intrinsic dims into
-	// the max box; fall back to a 16:9 default when dims are unknown.
-	const reserveStyle = (): Record<string, string> => {
-		const w = props.reserveWidth;
-		const h = props.reserveHeight;
-		if (!w || !h)
-			return { width: `${MAX_W}px`, height: `${(MAX_W * 9) / 16}px` };
+	// Once metadata loads the video's own size wins over the sender's claim.
+	const box = (): { w: number; h: number } | null => {
+		const { w, h } = natural() ?? {
+			w: props.reserveWidth ?? 0,
+			h: props.reserveHeight ?? 0,
+		};
+		if (!w || !h) return null;
 		const scale = Math.min(MAX_W / w, MAX_H / h, 1);
+		// Never too small to hold the controls, whatever the sender claims.
 		return {
-			width: `${Math.round(w * scale)}px`,
-			height: `${Math.round(h * scale)}px`,
+			w: Math.max(MIN_BOX, Math.round(w * scale)),
+			h: Math.max(MIN_BOX, Math.round(h * scale)),
 		};
 	};
+	// Reserve the same box the player will occupy; fall back to a 16:9 default
+	// when dims are unknown.
+	const reserveStyle = (): Record<string, string> => {
+		const { w, h } = box() ?? { w: MAX_W, h: (MAX_W * 9) / 16 };
+		return { width: `${w}px`, height: `${h}px` };
+	};
 
-	const videoClass =
-		"mt-1 block h-auto w-auto max-h-64 max-w-[min(100%,24rem)] rounded bg-black object-contain";
+	// With known dimensions the box is fixed up front: a <video> otherwise sits
+	// at the browser's 300px default and jumps when its poster or metadata loads.
+	const playerBoxStyle = (): Record<string, string> | undefined => {
+		const b = box();
+		return b
+			? { width: `${b.w}px`, "aspect-ratio": `${b.w} / ${b.h}` }
+			: undefined;
+	};
+	// No overflow clipping here: it would cut off the video's focus outline.
+	const playerBoxClass = "relative mt-1 w-fit max-w-[min(100%,24rem)]";
+	const videoClass = (): string =>
+		`block rounded bg-black object-contain ${
+			box() ? "h-full w-full" : "h-auto w-auto max-h-64 max-w-full"
+		}`;
+	const adoptNaturalSize = (el: HTMLVideoElement): void => {
+		if (el.videoWidth && el.videoHeight) {
+			setNatural({ w: el.videoWidth, h: el.videoHeight });
+		}
+	};
 
 	return (
 		<Show
@@ -128,23 +170,43 @@ export const MediaVideo: Component<{
 						</div>
 					}
 				>
-					{(url) => (
-						// biome-ignore lint/a11y/useMediaCaption: received media has no caption track.
-						<video
-							controls
-							// `none`: don't fetch the video bytes until the user presses
-							// play, so a timeline of many videos doesn't burst N requests
-							// on render. The poster still shows.
-							preload="none"
-							playsinline
-							src={url()}
-							poster={props.posterUrl ?? undefined}
-							width={props.reserveWidth ?? undefined}
-							height={props.reserveHeight ?? undefined}
-							aria-label={props.label}
-							class={videoClass}
-						/>
-					)}
+					<Show
+						when={!isPlaybackFailure(fallback.phase())}
+						fallback={
+							<MediaPlaybackFailure
+								kind="video"
+								fallback={fallback}
+								httpUrl={props.httpUrl}
+								mimetype={props.mimetype}
+								filename={props.label}
+								size={props.size}
+							/>
+						}
+					>
+						<div class={playerBoxClass} style={playerBoxStyle()}>
+							{/* biome-ignore lint/a11y/useMediaCaption: received media has no caption track. */}
+							<video
+								ref={fallback.focusRef}
+								controls
+								// `none`: don't fetch the video bytes until the user presses
+								// play, so a timeline of many videos doesn't burst N requests
+								// on render. The poster still shows.
+								preload="none"
+								autoplay={fallback.autoplay()}
+								playsinline
+								src={fallback.src() ?? undefined}
+								poster={props.posterUrl ?? undefined}
+								onError={fallback.onError}
+								onLoadedMetadata={(e) => {
+									adoptNaturalSize(e.currentTarget);
+									fallback.onLoadedMetadata(e);
+								}}
+								aria-label={props.label}
+								class={videoClass()}
+							/>
+							<MediaDownloadOverlay kind="video" fallback={fallback} />
+						</div>
+					</Show>
 				</Show>
 			}
 		>
@@ -161,18 +223,19 @@ export const MediaVideo: Component<{
 				{/* Decrypted blob ready → play it. */}
 				<Match when={media.url()}>
 					{(url) => (
-						// biome-ignore lint/a11y/useMediaCaption: received media has no caption track.
-						<video
-							controls
-							autoplay
-							playsinline
-							src={url()}
-							poster={poster.url() ?? undefined}
-							width={props.reserveWidth ?? undefined}
-							height={props.reserveHeight ?? undefined}
-							aria-label={props.label}
-							class={videoClass}
-						/>
+						<div class={playerBoxClass} style={playerBoxStyle()}>
+							{/* biome-ignore lint/a11y/useMediaCaption: received media has no caption track. */}
+							<video
+								controls
+								autoplay
+								playsinline
+								src={url()}
+								poster={poster.url() ?? undefined}
+								onLoadedMetadata={(e) => adoptNaturalSize(e.currentTarget)}
+								aria-label={props.label}
+								class={videoClass()}
+							/>
+						</div>
 					)}
 				</Match>
 				{/* Decrypting after the play click. */}
